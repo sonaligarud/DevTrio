@@ -7,6 +7,7 @@ based on the LLM_PROVIDER environment variable.
 Supported providers:
   - openai      → Uses OpenAI GPT + text-embedding models
   - openrouter  → Uses OpenRouter (any model) via OpenAI-compatible API
+  - anthropic   → Uses Anthropic Claude LLM + local Ollama (or configured) embeddings
   - gemini      → Uses Google Gemini LLM + embedding models
   - ollama      → Uses a local Ollama server (e.g., llama3.2)
 
@@ -31,7 +32,7 @@ class LLMFactory:
     The provider is controlled by the LLM_PROVIDER env variable.
     """
 
-    SUPPORTED_PROVIDERS = {"openai", "openrouter", "gemini", "ollama"}
+    SUPPORTED_PROVIDERS = {"openai", "openrouter", "anthropic", "gemini", "ollama"}
 
     def __init__(self):
         self.provider = os.getenv("LLM_PROVIDER", "openai").lower().strip()
@@ -52,6 +53,8 @@ class LLMFactory:
             return self._get_openai_llm()
         elif self.provider == "openrouter":
             return self._get_openrouter_llm()
+        elif self.provider == "anthropic":
+            return self._get_anthropic_llm()
         elif self.provider == "gemini":
             return self._get_gemini_llm()
         elif self.provider == "ollama":
@@ -66,6 +69,17 @@ class LLMFactory:
             # Use Ollama embeddings locally (zero extra API key needed).
             # To switch to OpenAI embeddings, set OPENAI_API_KEY and change this.
             return self._get_ollama_embeddings()
+        elif self.provider == "anthropic":
+            # Anthropic does not provide an embeddings endpoint.
+            # Default to in-process ChromaDB ONNX embeddings (no Ollama needed).
+            embed_provider = os.getenv("EMBEDDING_PROVIDER", "local").lower().strip()
+            if embed_provider == "openai":
+                return self._get_openai_embeddings()
+            elif embed_provider == "gemini":
+                return self._get_gemini_embeddings()
+            elif embed_provider == "ollama":
+                return self._get_ollama_embeddings()
+            return self._get_local_embeddings()
         elif self.provider == "gemini":
             return self._get_gemini_embeddings()
         elif self.provider == "ollama":
@@ -157,6 +171,48 @@ class LLMFactory:
             )
         except ImportError:
             raise ImportError("langchain-openai is not installed. Run: pip install langchain-openai")
+
+    # ------------------------------------------------------------------
+    # Anthropic (Claude)
+    # ------------------------------------------------------------------
+
+    def _get_anthropic_llm(self):
+        """Load Anthropic Claude LLM via langchain-anthropic."""
+        try:
+            from langchain_anthropic import ChatAnthropic
+
+            api_key = os.getenv("ANTHROPIC_API_KEY")
+            model = os.getenv("ANTHROPIC_MODEL", "claude-haiku-4-5")
+
+            if not api_key:
+                raise ValueError("ANTHROPIC_API_KEY is not set in environment variables.")
+
+            logger.debug(f"Loading Anthropic LLM: {model}")
+            return ChatAnthropic(
+                anthropic_api_key=api_key,
+                model_name=model,
+                temperature=0.1,  # Low temp = factual, no hallucination
+            )
+        except ImportError:
+            raise ImportError("langchain-anthropic is not installed. Run: pip install langchain-anthropic")
+
+    def _get_local_embeddings(self):
+        """Load ChromaDB's built-in local ONNX embeddings (no external server needed)."""
+        from langchain_core.embeddings import Embeddings
+        from chromadb.utils.embedding_functions import DefaultEmbeddingFunction
+
+        class _ChromaLocalEmbeddings(Embeddings):
+            def __init__(self):
+                self._ef = DefaultEmbeddingFunction()
+
+            def embed_documents(self, texts):
+                return [list(map(float, v)) for v in self._ef(texts)]
+
+            def embed_query(self, text):
+                return list(map(float, self._ef([text])[0]))
+
+        logger.debug("Loading local ChromaDB ONNX embeddings (all-MiniLM-L6-v2)")
+        return _ChromaLocalEmbeddings()
 
     # ------------------------------------------------------------------
     # Google Gemini
